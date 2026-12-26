@@ -2,6 +2,7 @@
 #include "imgui_impl_opengl3.h"
 #include "esp.h"
 #include <EGL/egl.h>
+#include <GLES2/gl2.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
 #include <link.h>
@@ -57,24 +58,11 @@ static eglSwapBuffersWithDamage_t get_orig_swap_damage() {
     return orig_eglSwapBuffersWithDamage;
 }
 
-// ಈ swap call Unity ನಿಂದ ಬರುತ್ತಾ ಅಂತ ಚೆಕ್ ಮಾಡು
-static bool is_unity_caller(void* ret_addr) {
-    Dl_info info;
-    if (dladdr(ret_addr, &info) && info.dli_fname) {
-        const char* n = info.dli_fname;
-        if (strstr(n, "libunity.so")) return true;
-        if (strstr(n, "libil2cpp.so")) return true;
-        if (strstr(n, "libmain.so")) return true;
-    }
-    return false;
-}
-
 static void ensure_imgui_context(EGLDisplay dpy, EGLSurface surf) {
     EGLContext cur = eglGetCurrentContext();
     if (cur == EGL_NO_CONTEXT) return;
 
     if (cur != g_ctx) {
-        // ಹೊಸ GL context — ಹೊಸ ImGui context ಮಾಡು
         g_ctx = cur;
         g_imgui_inited = false;
         g_dpy = dpy;
@@ -86,6 +74,8 @@ static void ensure_imgui_context(EGLDisplay dpy, EGLSurface surf) {
         io.LogFilename = nullptr;
         io.MouseDrawCursor = true;
         ImGui::StyleColorsDark();
+
+        LOGI("New GL context -> new ImGui context");
     }
 }
 
@@ -97,13 +87,16 @@ static void init_imgui_gl(EGLDisplay dpy, EGLSurface surf) {
     eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
     if (w <= 0 || h <= 0) return;
 
+    const char* glver = (const char*)glGetString(GL_VERSION);
+    const char* glsl = (glver && strstr(glver, "OpenGL ES 3")) ? "#version 300 es" : "#version 100";
+
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)w, (float)h);
     io.DeltaTime = 1.0f / 60.0f;
 
-    ImGui_ImplOpenGL3_Init("#version 300 es");
+    ImGui_ImplOpenGL3_Init(glsl);
     g_imgui_inited = true;
-    LOGI("ImGui initialized %dx%d", w, h);
+    LOGI("ImGui initialized %dx%d (%s)", w, h, glsl);
 }
 
 static void render_frame() {
@@ -131,7 +124,12 @@ static void render_frame() {
     bool down = g_touch_down.load();
 
     io.AddMousePosEvent(tx, ty);
-    io.AddMouseButtonEvent(0, down);
+
+    static bool last_down = false;
+    if (down != last_down) {
+        io.AddMouseButtonEvent(0, down);
+        last_down = down;
+    }
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui::NewFrame();
@@ -142,11 +140,6 @@ static void render_frame() {
 
 static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
     eglSwapBuffers_t orig = get_orig_swap();
-
-    void* ret = __builtin_return_address(0);
-    if (!is_unity_caller(ret)) {
-        return orig ? orig(dpy, surf) : EGL_TRUE;
-    }
 
     g_dpy = dpy;
     g_surf = surf;
@@ -162,13 +155,6 @@ static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
 static EGLBoolean hook_eglSwapBuffersWithDamage(EGLDisplay dpy, EGLSurface surf, EGLint* rects, EGLint n_rects) {
     eglSwapBuffersWithDamage_t orig_dmg = get_orig_swap_damage();
     eglSwapBuffers_t orig = get_orig_swap();
-
-    void* ret = __builtin_return_address(0);
-    if (!is_unity_caller(ret)) {
-        if (orig_dmg) return orig_dmg(dpy, surf, rects, n_rects);
-        if (orig) return orig(dpy, surf);
-        return EGL_TRUE;
-    }
 
     g_dpy = dpy;
     g_surf = surf;
@@ -248,7 +234,6 @@ static int patch_got_for_module(uintptr_t base, const Elf64_Phdr* phdr, int phnu
             *got = hook;
             __builtin___clear_cache((char*)got, (char*)got + sizeof(uintptr_t));
             patched++;
-            LOGI("patched %s", name);
         }
     }
     return patched;
