@@ -124,9 +124,12 @@ static get_pos_t g_get_pos = nullptr;
 static Vec3 read_transform_pos(void* tr) {
     Vec3 out = {0, 0, 0};
     if (!tr) return out;
+
     if (!g_get_pos && il2cpp_resolve_icall)
         g_get_pos = (get_pos_t)il2cpp_resolve_icall("UnityEngine.Transform::get_position");
+
     if (g_get_pos) return g_get_pos(tr);
+
     return *(Vec3*)((uintptr_t)tr + offsets::transform_pos);
 }
 
@@ -217,6 +220,7 @@ void esp_update() {
         float hp = 100.0f;
         void* dmg = *(void**)((uintptr_t)ai + offsets::ai_damage);
         if (dmg) hp = *(float*)((uintptr_t)dmg + offsets::dmg_hitpoints);
+        if (hp <= 0.0f) continue;
 
         enemies.push_back({pos, hp, faction, ai});
     }
@@ -232,6 +236,7 @@ void esp_draw() {
         float dist = sqrtf(powf(e.pos.x - local_pos.x, 2) +
                            powf(e.pos.y - local_pos.y, 2) +
                            powf(e.pos.z - local_pos.z, 2));
+        if (dist < 1.0f) continue;
 
         float box_h = 800.0f / dist;
         float box_w = box_h * 0.5f;
