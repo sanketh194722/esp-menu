@@ -26,6 +26,7 @@ static eglSwapBuffers_t orig_eglSwapBuffers = nullptr;
 static eglSwapBuffersWithDamage_t orig_eglSwapBuffersWithDamage = nullptr;
 static void* g_egl_handle = nullptr;
 
+static bool g_ctx_created = false;
 static bool g_imgui_inited = false;
 static bool g_il2cpp_inited = false;
 static EGLDisplay g_dpy = nullptr;
@@ -35,18 +36,41 @@ static std::atomic<float> g_touch_x{0.0f};
 static std::atomic<float> g_touch_y{0.0f};
 static std::atomic<bool> g_touch_down{false};
 
+static void* get_egl_handle() {
+    if (!g_egl_handle) g_egl_handle = dlopen("libEGL.so", RTLD_NOW);
+    return g_egl_handle;
+}
+
+static eglSwapBuffers_t get_orig_swap() {
+    if (!orig_eglSwapBuffers) {
+        void* h = get_egl_handle();
+        if (h) orig_eglSwapBuffers = (eglSwapBuffers_t)dlsym(h, "eglSwapBuffers");
+    }
+    return orig_eglSwapBuffers;
+}
+
+static eglSwapBuffersWithDamage_t get_orig_swap_damage() {
+    if (!orig_eglSwapBuffersWithDamage) {
+        void* h = get_egl_handle();
+        if (h) orig_eglSwapBuffersWithDamage = (eglSwapBuffersWithDamage_t)dlsym(h, "eglSwapBuffersWithDamageKHR");
+    }
+    return orig_eglSwapBuffersWithDamage;
+}
+
 static void init_imgui_gl(EGLDisplay dpy, EGLSurface surf) {
     if (g_imgui_inited) return;
+
     EGLint w = 0, h = 0;
     eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
     eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
     if (w <= 0 || h <= 0) return;
 
-    screen_size.x = (float)w;
-    screen_size.y = (float)h;
+    if (!g_ctx_created) {
+        ImGui::CreateContext();
+        ImGui::StyleColorsDark();
+        g_ctx_created = true;
+    }
 
-    ImGui::CreateContext();
-    ImGui::StyleColorsDark();
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)w, (float)h);
     io.DeltaTime = 1.0f / 60.0f;
@@ -79,6 +103,7 @@ static void render_frame() {
     float tx = g_touch_x.load();
     float ty = g_touch_y.load();
     bool down = g_touch_down.load();
+
     io.AddMousePosEvent(tx, ty);
     io.AddMouseButtonEvent(0, down);
 
@@ -90,39 +115,52 @@ static void render_frame() {
 }
 
 static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
-    if (!g_egl_handle) g_egl_handle = dlopen("libEGL.so", RTLD_NOW);
-    if (!orig_eglSwapBuffers)
-        orig_eglSwapBuffers = (eglSwapBuffers_t)dlsym(g_egl_handle, "eglSwapBuffers");
-
     g_dpy = dpy;
     g_surf = surf;
 
     if (!g_imgui_inited) init_imgui_gl(dpy, surf);
     render_frame();
 
-    return orig_eglSwapBuffers ? orig_eglSwapBuffers(dpy, surf) : EGL_FALSE;
+    eglSwapBuffers_t orig = get_orig_swap();
+    if (orig) return orig(dpy, surf);
+    return EGL_TRUE;
 }
 
 static EGLBoolean hook_eglSwapBuffersWithDamage(EGLDisplay dpy, EGLSurface surf, EGLint* rects, EGLint n_rects) {
-    if (!g_egl_handle) g_egl_handle = dlopen("libEGL.so", RTLD_NOW);
-    if (!orig_eglSwapBuffersWithDamage)
-        orig_eglSwapBuffersWithDamage = (eglSwapBuffersWithDamage_t)dlsym(g_egl_handle, "eglSwapBuffersWithDamageKHR");
-
     g_dpy = dpy;
     g_surf = surf;
 
     if (!g_imgui_inited) init_imgui_gl(dpy, surf);
     render_frame();
 
-    if (orig_eglSwapBuffersWithDamage)
-        return orig_eglSwapBuffersWithDamage(dpy, surf, rects, n_rects);
-    if (orig_eglSwapBuffers)
-        return orig_eglSwapBuffers(dpy, surf);
-    return EGL_FALSE;
+    eglSwapBuffersWithDamage_t orig_dmg = get_orig_swap_damage();
+    if (orig_dmg) return orig_dmg(dpy, surf, rects, n_rects);
+
+    eglSwapBuffers_t orig = get_orig_swap();
+    if (orig) return orig(dpy, surf);
+
+    return EGL_TRUE;
 }
 
-// ---------- GOT patch ----------
-static int g_patch_count = 0;
+static void* hook_dlsym(void* handle, const char* symbol) {
+    if (symbol) {
+        if (strcmp(symbol, "eglSwapBuffers") == 0) {
+            if (!orig_eglSwapBuffers) {
+                void* h = get_egl_handle();
+                if (h) orig_eglSwapBuffers = (eglSwapBuffers_t)dlsym(h, symbol);
+            }
+            return (void*)&hook_eglSwapBuffers;
+        }
+        if (strcmp(symbol, "eglSwapBuffersWithDamageKHR") == 0) {
+            if (!orig_eglSwapBuffersWithDamage) {
+                void* h = get_egl_handle();
+                if (h) orig_eglSwapBuffersWithDamage = (eglSwapBuffersWithDamage_t)dlsym(h, symbol);
+            }
+            return (void*)&hook_eglSwapBuffersWithDamage;
+        }
+    }
+    return dlsym(handle, symbol);
+}
 
 static int patch_got_for_module(uintptr_t base, const Elf64_Phdr* phdr, int phnum) {
     const Elf64_Dyn* dyn = nullptr;
@@ -134,72 +172,66 @@ static int patch_got_for_module(uintptr_t base, const Elf64_Phdr* phdr, int phnu
     }
     if (!dyn) return 0;
 
-    uintptr_t jmprel = 0, pltrelsz = 0, symtab = 0, strtab = 0, rela = 0, relasz = 0;
+    uintptr_t jmprel = 0, pltrelsz = 0, symtab = 0, strtab = 0;
     for (const Elf64_Dyn* d = dyn; d->d_tag != DT_NULL; ++d) {
         switch (d->d_tag) {
             case DT_JMPREL: jmprel = d->d_un.d_ptr; break;
             case DT_PLTRELSZ: pltrelsz = d->d_un.d_val; break;
             case DT_SYMTAB: symtab = d->d_un.d_ptr; break;
             case DT_STRTAB: strtab = d->d_un.d_ptr; break;
-            case DT_RELA: rela = d->d_un.d_ptr; break;
-            case DT_RELASZ: relasz = d->d_un.d_val; break;
         }
     }
-    if (!symtab || !strtab) return 0;
+    if (!symtab || !strtab || !jmprel || !pltrelsz) return 0;
+
+    Elf64_Rela* r = (Elf64_Rela*)(base + jmprel);
+    size_t count = pltrelsz / sizeof(Elf64_Rela);
+    Elf64_Sym* syms = (Elf64_Sym*)(base + symtab);
+    const char* strs = (const char*)(base + strtab);
 
     int patched = 0;
-    auto patch_one = [&](uintptr_t got_addr, uintptr_t hook_addr) {
-        uintptr_t* got = (uintptr_t*)got_addr;
-        if (*got == hook_addr) return;
-        uintptr_t page = got_addr & ~(uintptr_t)(getpagesize() - 1);
-        mprotect((void*)page, getpagesize(), PROT_READ | PROT_WRITE);
-        *got = hook_addr;
-        __builtin___clear_cache((char*)got, (char*)got + sizeof(uintptr_t));
-        patched++;
-    };
+    for (size_t i = 0; i < count; i++) {
+        uint32_t sym_idx = ELF64_R_SYM(r[i].r_info);
+        if (sym_idx == 0) continue;
+        const char* name = strs + syms[sym_idx].st_name;
+        if (!name) continue;
 
-    auto process_rela = [&](uintptr_t rel_addr, size_t rel_size) {
-        if (!rel_addr || !rel_size) return;
-        Elf64_Rela* r = (Elf64_Rela*)(base + rel_addr);
-        size_t count = rel_size / sizeof(Elf64_Rela);
-        Elf64_Sym* syms = (Elf64_Sym*)(base + symtab);
-        const char* strs = (const char*)(base + strtab);
+        uintptr_t hook = 0;
+        if (strcmp(name, "dlsym") == 0) hook = (uintptr_t)&hook_dlsym;
+        else if (strcmp(name, "eglSwapBuffers") == 0) hook = (uintptr_t)&hook_eglSwapBuffers;
+        else if (strcmp(name, "eglSwapBuffersWithDamageKHR") == 0) hook = (uintptr_t)&hook_eglSwapBuffersWithDamage;
 
-        for (size_t i = 0; i < count; i++) {
-            uint32_t sym_idx = ELF64_R_SYM(r[i].r_info);
-            if (sym_idx == 0) continue;
-            const char* name = strs + syms[sym_idx].st_name;
-            if (!name) continue;
-
-            if (strcmp(name, "eglSwapBuffers") == 0) {
-                patch_one(base + r[i].r_offset, (uintptr_t)&hook_eglSwapBuffers);
-            } else if (strcmp(name, "eglSwapBuffersWithDamageKHR") == 0) {
-                patch_one(base + r[i].r_offset, (uintptr_t)&hook_eglSwapBuffersWithDamage);
-            }
+        if (hook) {
+            uintptr_t got_addr = base + r[i].r_offset;
+            uintptr_t* got = (uintptr_t*)got_addr;
+            uintptr_t page = got_addr & ~(uintptr_t)(getpagesize() - 1);
+            mprotect((void*)page, getpagesize(), PROT_READ | PROT_WRITE);
+            *got = hook;
+            __builtin___clear_cache((char*)got, (char*)got + sizeof(uintptr_t));
+            patched++;
+            LOGI("patched %s", name);
         }
-    };
-
-    process_rela(jmprel, pltrelsz);
-    process_rela(rela, relasz);
+    }
     return patched;
 }
 
 static int dl_cb(struct dl_phdr_info* info, size_t, void*) {
     if (!info->dlpi_name || !info->dlpi_name[0]) return 0;
-    if (strstr(info->dlpi_name, "libEGL.so")) return 0;
     if (strstr(info->dlpi_name, "libmenu.so")) return 0;
-    int n = patch_got_for_module(info->dlpi_addr, info->dlpi_phdr, info->dlpi_phnum);
-    g_patch_count += n;
+    if (strstr(info->dlpi_name, "libdl.so")) return 0;
+    if (strstr(info->dlpi_name, "libc.so")) return 0;
+    if (strstr(info->dlpi_name, "libEGL.so")) return 0;
+    if (strstr(info->dlpi_name, "libGLESv2.so")) return 0;
+    if (strstr(info->dlpi_name, "libandroid.so")) return 0;
+    if (strstr(info->dlpi_name, "liblog.so")) return 0;
+    patch_got_for_module(info->dlpi_addr, info->dlpi_phdr, info->dlpi_phnum);
     return 0;
 }
 
 static void* hook_installer(void*) {
-    for (int i = 0; i < 200; i++) {
+    for (int i = 0; i < 600; i++) {
         dl_iterate_phdr(dl_cb, nullptr);
-        if (g_patch_count > 0) break;
         usleep(50000);
     }
-    LOGI("EGL hook patched count=%d", g_patch_count);
     return nullptr;
 }
 
@@ -209,7 +241,6 @@ void on_load() {
     pthread_create(&t, nullptr, hook_installer, nullptr);
 }
 
-// ---------- Touch JNI ----------
 extern "C" JNIEXPORT void JNICALL
 Java_com_unity3d_player_UnityPlayerActivity_nativeTouch(JNIEnv*, jclass, jfloat x, jfloat y, jint action) {
     g_touch_x.store(x);
