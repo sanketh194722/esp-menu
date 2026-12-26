@@ -23,6 +23,7 @@ extern float aimbot_fov;
 extern float aimbot_smooth;
 extern bool aimbot_on;
 
+bool unity_alive(void* obj);
 void init_il2cpp();
 void* get_camera_control();
 void* get_local_player();
