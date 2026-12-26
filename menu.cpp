@@ -4,6 +4,9 @@
 bool esp_on = false;
 
 void render_menu() {
+    ImGui::SetNextWindowSize(ImVec2(520, 340), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowPos(ImVec2(40, 80), ImGuiCond_FirstUseEver);
+
     ImGui::Begin("Battle Royale Panel");
 
     ImGui::Checkbox("ESP Box", &esp_on);
