@@ -26,7 +26,7 @@ static eglSwapBuffers_t orig_eglSwapBuffers = nullptr;
 static eglSwapBuffersWithDamage_t orig_eglSwapBuffersWithDamage = nullptr;
 static void* g_egl_handle = nullptr;
 
-static bool g_ctx_created = false;
+static EGLContext g_ctx = EGL_NO_CONTEXT;
 static bool g_imgui_inited = false;
 static bool g_il2cpp_inited = false;
 static EGLDisplay g_dpy = nullptr;
@@ -57,6 +57,38 @@ static eglSwapBuffersWithDamage_t get_orig_swap_damage() {
     return orig_eglSwapBuffersWithDamage;
 }
 
+// ಈ swap call Unity ನಿಂದ ಬರುತ್ತಾ ಅಂತ ಚೆಕ್ ಮಾಡು
+static bool is_unity_caller(void* ret_addr) {
+    Dl_info info;
+    if (dladdr(ret_addr, &info) && info.dli_fname) {
+        const char* n = info.dli_fname;
+        if (strstr(n, "libunity.so")) return true;
+        if (strstr(n, "libil2cpp.so")) return true;
+        if (strstr(n, "libmain.so")) return true;
+    }
+    return false;
+}
+
+static void ensure_imgui_context(EGLDisplay dpy, EGLSurface surf) {
+    EGLContext cur = eglGetCurrentContext();
+    if (cur == EGL_NO_CONTEXT) return;
+
+    if (cur != g_ctx) {
+        // ಹೊಸ GL context — ಹೊಸ ImGui context ಮಾಡು
+        g_ctx = cur;
+        g_imgui_inited = false;
+        g_dpy = dpy;
+        g_surf = surf;
+
+        ImGui::CreateContext();
+        ImGuiIO& io = ImGui::GetIO();
+        io.IniFilename = nullptr;
+        io.LogFilename = nullptr;
+        io.MouseDrawCursor = true;
+        ImGui::StyleColorsDark();
+    }
+}
+
 static void init_imgui_gl(EGLDisplay dpy, EGLSurface surf) {
     if (g_imgui_inited) return;
 
@@ -64,12 +96,6 @@ static void init_imgui_gl(EGLDisplay dpy, EGLSurface surf) {
     eglQuerySurface(dpy, surf, EGL_WIDTH, &w);
     eglQuerySurface(dpy, surf, EGL_HEIGHT, &h);
     if (w <= 0 || h <= 0) return;
-
-    if (!g_ctx_created) {
-        ImGui::CreateContext();
-        ImGui::StyleColorsDark();
-        g_ctx_created = true;
-    }
 
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2((float)w, (float)h);
@@ -115,30 +141,44 @@ static void render_frame() {
 }
 
 static EGLBoolean hook_eglSwapBuffers(EGLDisplay dpy, EGLSurface surf) {
+    eglSwapBuffers_t orig = get_orig_swap();
+
+    void* ret = __builtin_return_address(0);
+    if (!is_unity_caller(ret)) {
+        return orig ? orig(dpy, surf) : EGL_TRUE;
+    }
+
     g_dpy = dpy;
     g_surf = surf;
 
+    ensure_imgui_context(dpy, surf);
     if (!g_imgui_inited) init_imgui_gl(dpy, surf);
     render_frame();
 
-    eglSwapBuffers_t orig = get_orig_swap();
     if (orig) return orig(dpy, surf);
     return EGL_TRUE;
 }
 
 static EGLBoolean hook_eglSwapBuffersWithDamage(EGLDisplay dpy, EGLSurface surf, EGLint* rects, EGLint n_rects) {
+    eglSwapBuffersWithDamage_t orig_dmg = get_orig_swap_damage();
+    eglSwapBuffers_t orig = get_orig_swap();
+
+    void* ret = __builtin_return_address(0);
+    if (!is_unity_caller(ret)) {
+        if (orig_dmg) return orig_dmg(dpy, surf, rects, n_rects);
+        if (orig) return orig(dpy, surf);
+        return EGL_TRUE;
+    }
+
     g_dpy = dpy;
     g_surf = surf;
 
+    ensure_imgui_context(dpy, surf);
     if (!g_imgui_inited) init_imgui_gl(dpy, surf);
     render_frame();
 
-    eglSwapBuffersWithDamage_t orig_dmg = get_orig_swap_damage();
     if (orig_dmg) return orig_dmg(dpy, surf, rects, n_rects);
-
-    eglSwapBuffers_t orig = get_orig_swap();
     if (orig) return orig(dpy, surf);
-
     return EGL_TRUE;
 }
 
