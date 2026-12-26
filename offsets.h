@@ -35,7 +35,7 @@ namespace offsets {
     constexpr uintptr_t mlook_rot_y    = 0x54;
     constexpr uintptr_t mlook_transform = 0x98;
 
-    // Unity Transform position fallback
+    // Transform fallback
     constexpr uintptr_t transform_pos  = 0x38;
 
     // List<T>
