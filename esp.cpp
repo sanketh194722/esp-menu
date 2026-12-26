@@ -6,25 +6,25 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <ctime>
+#include <sys/mman.h>
+#include <cstring>
+#include <atomic>
 
 static void* (*il2cpp_domain_get)();
 static void** (*il2cpp_domain_get_assemblies)(void*, size_t*);
 static void* (*il2cpp_assembly_get_image)(void*);
 static void* (*il2cpp_class_from_name)(void*, const char*, const char*);
 static void* (*il2cpp_class_get_method_from_name)(void*, const char*, int);
-static void* (*il2cpp_runtime_invoke)(void*, void*, void**, void**);
 static void* (*il2cpp_resolve_icall)(const char*);
 static void* (*il2cpp_thread_attach)(void*);
-static void* (*il2cpp_class_get_type)(void*);
-static void* (*il2cpp_type_get_object)(const void*);
-static void* (*il2cpp_object_unbox)(void*);
 
 static void* g_img = nullptr;
-static void* g_camera_control = nullptr;
-static void* g_transform_cls = nullptr;
-static void* g_get_pos_method = nullptr;
-static time_t g_last_cc_search = 0;
+static std::atomic<void*> g_camera_control{nullptr};
 static bool g_il2cpp_ready = false;
+static bool g_hook_installed = false;
+static int g_hook_target_type = 0; // 1 = CameraControl, 2 = FPSPlayer
+
+extern "C" __attribute__((visibility("hidden"))) void* g_trampoline_addr = nullptr;
 
 std::vector<Enemy> enemies;
 Vec2 screen_size = {1920, 1080};
@@ -34,7 +34,7 @@ float cam_yaw = 0.0f;
 float cam_pitch = 0.0f;
 float cam_fov = 60.0f;
 
-// Unity Object m_CachedPtr check
+// Unity object alive check
 bool unity_alive(void* obj) {
     if (!obj) return false;
     void* cached = *(void**)((uintptr_t)obj + 0x10);
@@ -51,12 +51,8 @@ void init_il2cpp() {
     il2cpp_assembly_get_image = (decltype(il2cpp_assembly_get_image))dlsym(h, "il2cpp_assembly_get_image");
     il2cpp_class_from_name = (decltype(il2cpp_class_from_name))dlsym(h, "il2cpp_class_from_name");
     il2cpp_class_get_method_from_name = (decltype(il2cpp_class_get_method_from_name))dlsym(h, "il2cpp_class_get_method_from_name");
-    il2cpp_runtime_invoke = (decltype(il2cpp_runtime_invoke))dlsym(h, "il2cpp_runtime_invoke");
     il2cpp_resolve_icall = (decltype(il2cpp_resolve_icall))dlsym(h, "il2cpp_resolve_icall");
     il2cpp_thread_attach = (decltype(il2cpp_thread_attach))dlsym(h, "il2cpp_thread_attach");
-    il2cpp_class_get_type = (decltype(il2cpp_class_get_type))dlsym(h, "il2cpp_class_get_type");
-    il2cpp_type_get_object = (decltype(il2cpp_type_get_object))dlsym(h, "il2cpp_type_get_object");
-    il2cpp_object_unbox = (decltype(il2cpp_object_unbox))dlsym(h, "il2cpp_object_unbox");
 
     if (il2cpp_thread_attach && il2cpp_domain_get) {
         void* dom = il2cpp_domain_get();
@@ -94,38 +90,120 @@ static void* get_image() {
     return nullptr;
 }
 
-void* get_camera_control() {
-    if (g_camera_control) {
-        if (unity_alive(g_camera_control)) return g_camera_control;
-        g_camera_control = nullptr; // scene changed
+// ---------- ARM64 inline hook ----------
+extern "C" __attribute__((visibility("hidden"))) void on_update_hook(void* this_ptr) {
+    if (!this_ptr) return;
+    if (g_hook_target_type == 1) {
+        g_camera_control.store(this_ptr);
+    } else if (g_hook_target_type == 2) {
+        if (unity_alive(this_ptr)) {
+            void* cc = *(void**)((uintptr_t)this_ptr + offsets::fp_camera_ctrl);
+            if (cc) g_camera_control.store(cc);
+        }
     }
+}
 
-    time_t now = time(nullptr);
-    if (now - g_last_cc_search < 1) return nullptr;
-    g_last_cc_search = now;
+__attribute__((naked))
+void hook_stub() {
+    __asm__ volatile(
+        "stp x29, x30, [sp, #-16]!\n"
+        "stp x0, x1, [sp, #-16]!\n"
+        "bl on_update_hook\n"
+        "ldp x0, x1, [sp], #16\n"
+        "ldp x29, x30, [sp], #16\n"
+        "adrp x16, g_trampoline_addr\n"
+        "ldr x16, [x16, :lo12:g_trampoline_addr]\n"
+        "br x16\n"
+    );
+}
 
+static void* patch_arm64_code(void* target) {
+    uintptr_t t = (uintptr_t)target;
+
+    void* tramp = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (tramp == MAP_FAILED) return nullptr;
+
+    uint32_t* tr = (uint32_t*)tramp;
+    uint32_t* src = (uint32_t*)t;
+
+    for (int i = 0; i < 4; i++) tr[i] = src[i];
+
+    tr[4] = 0x58000050; // ldr x16, #8
+    tr[5] = 0xD61F0200; // br x16
+    uint64_t ret_addr = (uint64_t)(t + 16);
+    memcpy(tr + 6, &ret_addr, 8);
+
+    __builtin___clear_cache((char*)tramp, (char*)tramp + 32);
+    mprotect(tramp, 4096, PROT_READ | PROT_EXEC);
+
+    uintptr_t page = t & ~(uintptr_t)(getpagesize() - 1);
+    mprotect((void*)page, getpagesize(), PROT_READ | PROT_WRITE);
+
+    src[0] = 0x58000050; // ldr x16, #8
+    src[1] = 0xD61F0200; // br x16
+    uint64_t hook_addr = (uint64_t)&hook_stub;
+    memcpy(src + 2, &hook_addr, 8);
+
+    __builtin___clear_cache((char*)t, (char*)t + 16);
+    mprotect((void*)page, getpagesize(), PROT_READ | PROT_EXEC);
+
+    return tramp;
+}
+
+static void* get_method_ptr(void* cls, const char* name) {
+    if (!cls || !il2cpp_class_get_method_from_name) return nullptr;
+    void* m = il2cpp_class_get_method_from_name(cls, name, 0);
+    if (!m) return nullptr;
+    void* ptr = *(void**)m;
+    if (!ptr) return nullptr;
+    Dl_info info;
+    if (dladdr(ptr, &info) && info.dli_fname && strstr(info.dli_fname, "libil2cpp.so"))
+        return ptr;
+    return nullptr;
+}
+
+static void ensure_hook_installed() {
+    if (g_hook_installed) return;
+    if (!g_il2cpp_ready) init_il2cpp();
     void* img = get_image();
-    if (!img) return nullptr;
+    if (!img) return;
 
+    // 1. CameraControl Update / LateUpdate
     void* cc_cls = il2cpp_class_from_name(img, "", "CameraControl");
-    if (!cc_cls) return nullptr;
-
-    void* obj_cls = find_class_any("UnityEngine", "Object");
-    if (!obj_cls) return nullptr;
-
-    void* method = il2cpp_class_get_method_from_name(obj_cls, "FindObjectOfType", 1);
-    if (!method) return nullptr;
-
-    void* type_ptr = il2cpp_class_get_type ? il2cpp_class_get_type(cc_cls) : nullptr;
-    void* type_obj = (type_ptr && il2cpp_type_get_object) ? il2cpp_type_get_object(type_ptr) : nullptr;
-    if (!type_obj) return nullptr;
-
-    void* args[1] = { type_obj };
-    void* obj = il2cpp_runtime_invoke(method, nullptr, args, nullptr);
-    if (obj && unity_alive(obj)) {
-        g_camera_control = obj;
-        return obj;
+    if (cc_cls) {
+        void* ptr = get_method_ptr(cc_cls, "Update");
+        if (!ptr) ptr = get_method_ptr(cc_cls, "LateUpdate");
+        if (ptr) {
+            void* tramp = patch_arm64_code(ptr);
+            if (tramp) {
+                g_hook_target_type = 1;
+                g_trampoline_addr = tramp;
+                g_hook_installed = true;
+                return;
+            }
+        }
     }
+
+    // 2. FPSPlayer Update / LateUpdate
+    void* fp_cls = il2cpp_class_from_name(img, "", "FPSPlayer");
+    if (fp_cls) {
+        void* ptr = get_method_ptr(fp_cls, "Update");
+        if (!ptr) ptr = get_method_ptr(fp_cls, "LateUpdate");
+        if (ptr) {
+            void* tramp = patch_arm64_code(ptr);
+            if (tramp) {
+                g_hook_target_type = 2;
+                g_trampoline_addr = tramp;
+                g_hook_installed = true;
+            }
+        }
+    }
+}
+
+void* get_camera_control() {
+    ensure_hook_installed();
+    void* cc = g_camera_control.load();
+    if (cc && unity_alive(cc)) return cc;
     return nullptr;
 }
 
@@ -136,26 +214,33 @@ void* get_local_player() {
     return unity_alive(p) ? p : nullptr;
 }
 
+// ---------- Transform position ----------
+typedef Vec3 (*get_pos_t)(void*);
+typedef void (*get_pos_inj_t)(void*, Vec3*);
+
+static get_pos_t g_get_pos = nullptr;
+static get_pos_inj_t g_get_pos_injected = nullptr;
+static bool g_pos_resolved = false;
+
 static Vec3 read_transform_pos(void* tr) {
     Vec3 out = {0, 0, 0};
     if (!unity_alive(tr)) return out;
 
-    if (!g_transform_cls) {
-        void* img = get_image();
-        if (img && il2cpp_class_from_name)
-            g_transform_cls = il2cpp_class_from_name(img, "UnityEngine", "Transform");
+    if (!g_pos_resolved && il2cpp_resolve_icall) {
+        g_get_pos_injected = (get_pos_inj_t)il2cpp_resolve_icall("UnityEngine.Transform::get_position_Injected");
+        if (!g_get_pos_injected)
+            g_get_pos = (get_pos_t)il2cpp_resolve_icall("UnityEngine.Transform::get_position");
+        g_pos_resolved = true;
     }
-    if (!g_get_pos_method && g_transform_cls && il2cpp_class_get_method_from_name)
-        g_get_pos_method = il2cpp_class_get_method_from_name(g_transform_cls, "get_position", 0);
 
-    if (g_get_pos_method && il2cpp_runtime_invoke) {
-        void* res = il2cpp_runtime_invoke(g_get_pos_method, tr, nullptr, nullptr);
-        if (res) {
-            void* data = il2cpp_object_unbox ? il2cpp_object_unbox(res) : res;
-            if (data) out = *(Vec3*)data;
-        }
+    if (g_get_pos_injected) {
+        g_get_pos_injected(tr, &out);
+        return out;
     }
-    return out;
+    if (g_get_pos) {
+        return g_get_pos(tr);
+    }
+    return *(Vec3*)((uintptr_t)tr + offsets::transform_pos);
 }
 
 void update_camera() {
@@ -237,7 +322,7 @@ void esp_update() {
         if (!unity_alive(ai)) continue;
 
         int faction = *(int*)((uintptr_t)ai + offsets::ai_faction);
-        if (faction != 2 && faction != 3) continue; // 2/3 hostile only
+        if (faction != 2 && faction != 3) continue;
 
         void* tr = *(void**)((uintptr_t)ai + offsets::ai_transform);
         if (!unity_alive(tr)) continue;
