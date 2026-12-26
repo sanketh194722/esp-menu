@@ -33,6 +33,7 @@ static bool g_imgui_inited = false;
 static bool g_il2cpp_inited = false;
 static EGLDisplay g_dpy = nullptr;
 static EGLSurface g_surf = nullptr;
+static bool g_last_down = false;
 
 static std::atomic<float> g_touch_x{0.0f};
 static std::atomic<float> g_touch_y{0.0f};
@@ -63,6 +64,22 @@ static void ensure_imgui_context(EGLDisplay dpy, EGLSurface surf) {
     EGLContext cur = eglGetCurrentContext();
     if (cur == EGL_NO_CONTEXT) return;
 
+    if (cur != g_ctx) {
+        if (g_imgui_inited) {
+            ImGui_ImplOpenGL3_Shutdown();
+            g_imgui_inited = false;
+        }
+        if (g_ctx_created) {
+            ImGui::DestroyContext();
+            g_ctx_created = false;
+        }
+        g_ctx = cur;
+        g_dpy = dpy;
+        g_surf = surf;
+        g_last_down = false;
+        g_touch_down.store(false);
+    }
+
     if (!g_ctx_created) {
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
@@ -71,14 +88,6 @@ static void ensure_imgui_context(EGLDisplay dpy, EGLSurface surf) {
         io.MouseDrawCursor = true;
         ImGui::StyleColorsDark();
         g_ctx_created = true;
-    }
-
-    if (cur != g_ctx) {
-        g_ctx = cur;
-        g_imgui_inited = false;
-        g_dpy = dpy;
-        g_surf = surf;
-        LOGI("GL context changed -> re-init GL backend");
     }
 }
 
@@ -99,7 +108,6 @@ static void init_imgui_gl(EGLDisplay dpy, EGLSurface surf) {
 
     ImGui_ImplOpenGL3_Init(glsl);
     g_imgui_inited = true;
-    LOGI("ImGui GL backend init %dx%d (%s)", w, h, glsl);
 }
 
 static void render_frame() {
@@ -128,10 +136,9 @@ static void render_frame() {
 
     io.AddMousePosEvent(tx, ty);
 
-    static bool last_down = false;
-    if (down != last_down) {
+    if (down != g_last_down) {
         io.AddMouseButtonEvent(0, down);
-        last_down = down;
+        g_last_down = down;
     }
 
     ImGui_ImplOpenGL3_NewFrame();
