@@ -48,7 +48,8 @@ void aimbot_tick() {
     };
 
     float yaw   = atan2f(delta.x, delta.z) * 180.0f / 3.14159265f;
-    float pitch = -atan2f(delta.y, sqrtf(delta.x * delta.x + delta.z * delta.z)) * 180.0f / 3.14159265f;
+    float horiz = sqrtf(delta.x * delta.x + delta.z * delta.z);
+    float pitch = atan2f(delta.y, horiz) * 180.0f / 3.14159265f;
 
     static float cur_yaw = 0, cur_pitch = 0;
     cur_yaw   += (yaw - cur_yaw) / aimbot_smooth;
