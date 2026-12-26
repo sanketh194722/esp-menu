@@ -28,6 +28,7 @@ static eglSwapBuffersWithDamage_t orig_eglSwapBuffersWithDamage = nullptr;
 static void* g_egl_handle = nullptr;
 
 static EGLContext g_ctx = EGL_NO_CONTEXT;
+static bool g_ctx_created = false;
 static bool g_imgui_inited = false;
 static bool g_il2cpp_inited = false;
 static EGLDisplay g_dpy = nullptr;
@@ -62,20 +63,22 @@ static void ensure_imgui_context(EGLDisplay dpy, EGLSurface surf) {
     EGLContext cur = eglGetCurrentContext();
     if (cur == EGL_NO_CONTEXT) return;
 
-    if (cur != g_ctx) {
-        g_ctx = cur;
-        g_imgui_inited = false;
-        g_dpy = dpy;
-        g_surf = surf;
-
+    if (!g_ctx_created) {
         ImGui::CreateContext();
         ImGuiIO& io = ImGui::GetIO();
         io.IniFilename = nullptr;
         io.LogFilename = nullptr;
         io.MouseDrawCursor = true;
         ImGui::StyleColorsDark();
+        g_ctx_created = true;
+    }
 
-        LOGI("New GL context -> new ImGui context");
+    if (cur != g_ctx) {
+        g_ctx = cur;
+        g_imgui_inited = false;
+        g_dpy = dpy;
+        g_surf = surf;
+        LOGI("GL context changed -> re-init GL backend");
     }
 }
 
@@ -96,7 +99,7 @@ static void init_imgui_gl(EGLDisplay dpy, EGLSurface surf) {
 
     ImGui_ImplOpenGL3_Init(glsl);
     g_imgui_inited = true;
-    LOGI("ImGui initialized %dx%d (%s)", w, h, glsl);
+    LOGI("ImGui GL backend init %dx%d (%s)", w, h, glsl);
 }
 
 static void render_frame() {
