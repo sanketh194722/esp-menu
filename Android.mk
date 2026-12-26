@@ -1,7 +1,6 @@
 LOCAL_PATH := $(call my-dir)
 
 include $(CLEAR_VARS)
-
 LOCAL_MODULE := menu
 
 LOCAL_SRC_FILES := \
@@ -13,7 +12,6 @@ LOCAL_SRC_FILES := \
     imgui/imgui_draw.cpp \
     imgui/imgui_widgets.cpp \
     imgui/imgui_tables.cpp \
-    imgui/backends/imgui_impl_android.cpp \
     imgui/backends/imgui_impl_opengl3.cpp
 
 LOCAL_C_INCLUDES := \
