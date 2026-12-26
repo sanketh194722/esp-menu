@@ -17,9 +17,12 @@ static void* (*il2cpp_resolve_icall)(const char*);
 static void* (*il2cpp_thread_attach)(void*);
 static void* (*il2cpp_class_get_type)(void*);
 static void* (*il2cpp_type_get_object)(const void*);
+static void* (*il2cpp_object_unbox)(void*);
 
 static void* g_img = nullptr;
 static void* g_camera_control = nullptr;
+static void* g_transform_cls = nullptr;
+static void* g_get_pos_method = nullptr;
 static time_t g_last_cc_search = 0;
 static bool g_il2cpp_ready = false;
 
@@ -30,6 +33,13 @@ Vec3 cam_pos = {0, 0, 0};
 float cam_yaw = 0.0f;
 float cam_pitch = 0.0f;
 float cam_fov = 60.0f;
+
+// Unity Object m_CachedPtr check
+bool unity_alive(void* obj) {
+    if (!obj) return false;
+    void* cached = *(void**)((uintptr_t)obj + 0x10);
+    return cached != nullptr;
+}
 
 void init_il2cpp() {
     if (g_il2cpp_ready) return;
@@ -46,6 +56,7 @@ void init_il2cpp() {
     il2cpp_thread_attach = (decltype(il2cpp_thread_attach))dlsym(h, "il2cpp_thread_attach");
     il2cpp_class_get_type = (decltype(il2cpp_class_get_type))dlsym(h, "il2cpp_class_get_type");
     il2cpp_type_get_object = (decltype(il2cpp_type_get_object))dlsym(h, "il2cpp_type_get_object");
+    il2cpp_object_unbox = (decltype(il2cpp_object_unbox))dlsym(h, "il2cpp_object_unbox");
 
     if (il2cpp_thread_attach && il2cpp_domain_get) {
         void* dom = il2cpp_domain_get();
@@ -84,7 +95,10 @@ static void* get_image() {
 }
 
 void* get_camera_control() {
-    if (g_camera_control) return g_camera_control;
+    if (g_camera_control) {
+        if (unity_alive(g_camera_control)) return g_camera_control;
+        g_camera_control = nullptr; // scene changed
+    }
 
     time_t now = time(nullptr);
     if (now - g_last_cc_search < 1) return nullptr;
@@ -108,49 +122,60 @@ void* get_camera_control() {
 
     void* args[1] = { type_obj };
     void* obj = il2cpp_runtime_invoke(method, nullptr, args, nullptr);
-    if (obj) g_camera_control = obj;
-    return g_camera_control;
+    if (obj && unity_alive(obj)) {
+        g_camera_control = obj;
+        return obj;
+    }
+    return nullptr;
 }
 
 void* get_local_player() {
     void* cc = get_camera_control();
-    if (!cc) return nullptr;
-    return *(void**)((uintptr_t)cc + offsets::cam_fpsplayer);
+    if (!unity_alive(cc)) return nullptr;
+    void* p = *(void**)((uintptr_t)cc + offsets::cam_fpsplayer);
+    return unity_alive(p) ? p : nullptr;
 }
-
-typedef Vec3 (*get_pos_t)(void*);
-static get_pos_t g_get_pos = nullptr;
 
 static Vec3 read_transform_pos(void* tr) {
     Vec3 out = {0, 0, 0};
-    if (!tr) return out;
+    if (!unity_alive(tr)) return out;
 
-    if (!g_get_pos && il2cpp_resolve_icall)
-        g_get_pos = (get_pos_t)il2cpp_resolve_icall("UnityEngine.Transform::get_position");
+    if (!g_transform_cls) {
+        void* img = get_image();
+        if (img && il2cpp_class_from_name)
+            g_transform_cls = il2cpp_class_from_name(img, "UnityEngine", "Transform");
+    }
+    if (!g_get_pos_method && g_transform_cls && il2cpp_class_get_method_from_name)
+        g_get_pos_method = il2cpp_class_get_method_from_name(g_transform_cls, "get_position", 0);
 
-    if (g_get_pos) return g_get_pos(tr);
-
-    return *(Vec3*)((uintptr_t)tr + offsets::transform_pos);
+    if (g_get_pos_method && il2cpp_runtime_invoke) {
+        void* res = il2cpp_runtime_invoke(g_get_pos_method, tr, nullptr, nullptr);
+        if (res) {
+            void* data = il2cpp_object_unbox ? il2cpp_object_unbox(res) : res;
+            if (data) out = *(Vec3*)data;
+        }
+    }
+    return out;
 }
 
 void update_camera() {
     void* cc = get_camera_control();
-    if (!cc) return;
+    if (!unity_alive(cc)) return;
 
     void* ml = *(void**)((uintptr_t)cc + offsets::cam_mouselook);
-    if (ml) {
+    if (unity_alive(ml)) {
         cam_yaw = *(float*)((uintptr_t)ml + offsets::mlook_rot_x);
         cam_pitch = *(float*)((uintptr_t)ml + offsets::mlook_rot_y);
     }
 
     void* tr = *(void**)((uintptr_t)cc + offsets::cam_main_tr);
-    if (tr) cam_pos = read_transform_pos(tr);
+    if (unity_alive(tr)) cam_pos = read_transform_pos(tr);
     else cam_pos = *(Vec3*)((uintptr_t)cc + offsets::cam_pos);
 
     void* walker = *(void**)((uintptr_t)cc + offsets::cam_walker);
-    if (walker) {
+    if (unity_alive(walker)) {
         void* wtr = *(void**)((uintptr_t)walker + offsets::walker_transform);
-        if (wtr) local_pos = read_transform_pos(wtr);
+        if (unity_alive(wtr)) local_pos = read_transform_pos(wtr);
     }
 }
 
@@ -195,31 +220,33 @@ void esp_update() {
     update_camera();
 
     void* local = get_local_player();
-    if (!local) return;
+    if (!unity_alive(local)) return;
 
     void* registry = *(void**)((uintptr_t)local + offsets::fp_npc_registry);
-    if (!registry) return;
+    if (!unity_alive(registry)) return;
 
     void* list = *(void**)((uintptr_t)registry + offsets::npc_list);
     if (!list) return;
 
     int count = *(int*)((uintptr_t)list + offsets::list_size);
     void** items = *(void***)((uintptr_t)list + offsets::list_items);
-    if (!items || count <= 0 || count > 500) return;
+    if (!items || count <= 0 || count > 300) return;
 
     for (int i = 0; i < count; i++) {
         void* ai = items[i];
-        if (!ai) continue;
+        if (!unity_alive(ai)) continue;
+
         int faction = *(int*)((uintptr_t)ai + offsets::ai_faction);
-        if (faction == 1) continue;
+        if (faction != 2 && faction != 3) continue; // 2/3 hostile only
 
         void* tr = *(void**)((uintptr_t)ai + offsets::ai_transform);
-        if (!tr) continue;
+        if (!unity_alive(tr)) continue;
+
         Vec3 pos = read_transform_pos(tr);
 
         float hp = 100.0f;
         void* dmg = *(void**)((uintptr_t)ai + offsets::ai_damage);
-        if (dmg) hp = *(float*)((uintptr_t)dmg + offsets::dmg_hitpoints);
+        if (unity_alive(dmg)) hp = *(float*)((uintptr_t)dmg + offsets::dmg_hitpoints);
         if (hp <= 0.0f) continue;
 
         enemies.push_back({pos, hp, faction, ai});
