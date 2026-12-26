@@ -8,10 +8,10 @@ bool aimbot_on = false;
 
 static void set_camera_rotation(float yaw, float pitch) {
     void* cc = get_camera_control();
-    if (!cc) return;
+    if (!unity_alive(cc)) return;
 
     void* ml = *(void**)((uintptr_t)cc + offsets::cam_mouselook);
-    if (!ml) return;
+    if (!unity_alive(ml)) return;
 
     if (pitch >  89.0f) pitch =  89.0f;
     if (pitch < -89.0f) pitch = -89.0f;
